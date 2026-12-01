@@ -389,6 +389,104 @@ class TestJackpotRobot(unittest.TestCase):
             except Exception as e:
                 self.fail(f'Randomized simulation or stat mutation caused exception: {e}')
 
+    def test_auto_play_pit_use_drops_once_only(self):
+        jackpot.rack = jackpot.initialize_rack(2)
+        rack = jackpot.rack
+        # Setup row 5 with M M M _ _ and pit M so USE completes jackpot without duplicating tile
+        rack[0][5][4] = 'M'
+        rack[0][5][3] = 'M'
+        rack[0][5][2] = 'M'
+        rack[0][5][5] = 'M'
+        h_jkpt, d_jkpt, cont_round, preferences, c, o, b, m = jackpot.initialize_round(2)
+        m -= 4
+        valid_cols = jackpot.col_choices(1)
+
+        valid_cols, rack, preferences, h_jkpt, d_jkpt, c, o, b, m = jackpot.auto_play(
+            1, rack, preferences, 1, ['M'], valid_cols, False, h_jkpt, d_jkpt,
+            ['M', 'M', 'M', 'C'], True, c, o, b, m, interactive=False, silent=True
+        )
+        # 3 existing + 1 from pit + 1 rolled M = 5 tiles total (not 6!)
+        board_m = sum(row.count('M') for row in rack[0][1:])
+        self.assertEqual(board_m, 5)
+        self.assertEqual(rack[0][5][5], '_')
+        self.assertEqual(m, 21 - 5)
+
+    def test_pit_use_undo_preserves_supply(self):
+        import builtins
+        jackpot.rack = jackpot.initialize_rack(1)
+        jackpot.game, jackpot.player_bonus, _ = jackpot.initialize_game(1)
+        jackpot.rack[0][5][5] = 'M'
+
+        # User picks 'U', chooses col 1, undoes at confirmation ('Z'), cancels column ('Z'), then chooses 'N'
+        inputs = ['U', '1', 'Z', 'Z', 'N']
+        orig_input = builtins.input
+        builtins.input = lambda *args: inputs.pop(0)
+        try:
+            valid_cols, h_jkpt, d_jkpt, swap, c, o, b, m = jackpot.handle_pit_action(
+                1, 1, ['C'], [1, 2, 3, 4, 5], {0: False}, {0: False},
+                ['C', 'C', 'C', 'O'], False, 10, 10, 10, 10
+            )
+        finally:
+            builtins.input = orig_input
+
+        self.assertEqual(jackpot.rack[0][5][5], 'M')
+        self.assertEqual((c, o, b, m), (10, 10, 10, 10))
+        self.assertEqual(jackpot.empty_cells(1), 15)
+
+        # Now actually use pit tile into col 1 and confirm; supply should still remain unchanged
+        inputs2 = ['U', '1', '']
+        builtins.input = lambda *args: inputs2.pop(0)
+        try:
+            valid_cols, h_jkpt, d_jkpt, swap, c, o, b, m = jackpot.handle_pit_action(
+                1, 1, ['C'], [1, 2, 3, 4, 5], {0: False}, {0: False},
+                ['C', 'C', 'C', 'O'], False, 10, 10, 10, 10
+            )
+        finally:
+            builtins.input = orig_input
+
+        self.assertEqual(jackpot.rack[0][5][5], '_')
+        self.assertEqual(jackpot.rack[0][5][0], 'M')
+        self.assertEqual((c, o, b, m), (10, 10, 10, 10))
+
+    def test_defensive_alpha_prefers_denying_scarce_opponent_tile(self):
+        # Opponent needs exactly 1 'M' to complete a Row 5 Jackpot, and only 1 'M' remains in supply
+        my_board = jackpot.initialize_rack(1)[0]
+        opp_board = jackpot.initialize_rack(1)[0]
+        for c_idx in range(4):
+            opp_board[5][c_idx] = 'M'
+        # Make Cherry equally good for me on an empty board? No: compare M vs B when both M and B are available
+        # With high alpha and only 1 M left in supply, taking M denies opponent +200 EV
+        scarce_supply = {'C': 20, 'O': 20, 'B': 20, 'M': 1}
+        play, _, _, _ = jackpot.find_best_play(
+            my_board, ['B', 'M'], doubles=False, empty=False,
+            supply=scarce_supply, all_boards=[my_board, opp_board], alpha=2.0
+        )
+        self.assertEqual(play[1][0][0], 'M')
+
+    def test_score_rack_explicit_supply_and_exact_dice_probabilities(self):
+        import io
+        from contextlib import redirect_stdout
+        import scoring
+
+        # Exact roll probabilities match 1,296 dice enumeration
+        self.assertAlmostEqual(scoring.TILE_PROBABILITIES['C'], 656 / 1296)
+        self.assertAlmostEqual(scoring.TILE_PROBABILITIES['O'], 466 / 1296)
+        self.assertAlmostEqual(scoring.TILE_PROBABILITIES['B'], 466 / 1296)
+        self.assertAlmostEqual(scoring.TILE_PROBABILITIES['M'], 304 / 1296)
+
+        # score_rack works with explicit supply without needing module globals
+        racks = jackpot.initialize_rack(2)
+        g = {0: [100, 0, 0], 1: [50, 0, 0]}
+        b = {0: [30, 0, 0], 1: [0, 0, 0]}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            forfeit = jackpot.score_rack(1, racks, g, b, True, supply={'C': 35, 'O': 28, 'B': 28, 'M': 21})
+        self.assertTrue(forfeit)
+        out = buf.getvalue()
+        self.assertIn("1 2 3 4 5 | Pit", out)
+        self.assertIn("Round: 100", out)
+        self.assertIn("Bonus: 30", out)
+
 
 if __name__ == '__main__':
     unittest.main()
