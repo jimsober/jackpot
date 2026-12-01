@@ -4,7 +4,7 @@
   "logFile": "jackpot_log.json",
   "logMaxBytes": 1048576,
   "logBackupCount": 5,
-  "botPacing": 0.5,
-  "botTurnPause": 1,
+  "botPacing": 0.25,
+  "botTurnPause": 0.25,
   "botDefenseAlpha": 0.25
 }

@@ -2,17 +2,22 @@
 
 import json
 import os
-import sys
 from datetime import datetime
 
 from shared_logger import get_logger
+from scoring import clear_screen
+
 LOGGER = get_logger("high_scores")
 
 DEFAULT_MAX_ENTRIES = 5
 
 
-def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
+def _parse_entry_date(entry):
+    date_str = entry.get('date', '')
+    try:
+        return datetime.strptime(date_str, "%m/%d/%Y %H:%M:%S")
+    except (ValueError, TypeError):
+        return datetime.min
 
 
 def ensure_high_scores_file():
@@ -113,8 +118,11 @@ def record_high_score(scope, player_name, score, num_players, max_entries=DEFAUL
             'date': now_str
         }
         matching.append(new_entry)
-        # Sort descending by score, tie-breaking by date descending
-        matching.sort(key=lambda x: (x.get('score', 0)), reverse=True)
+        # Sort descending by score, tie-breaking by date descending (and newer insertion first)
+        matching.sort(
+            key=lambda x: (x.get('score', 0), _parse_entry_date(x), x is new_entry),
+            reverse=True,
+        )
         # Keep top max_entries
         matching = matching[:max_entries]
 
@@ -165,7 +173,7 @@ def format_leaderboard(data=None, max_entries=DEFAULT_MAX_ENTRIES):
         entries = data.get(key, [])
         for p in range(2, 5):
             p_entries = [e for e in entries if e.get('players') == p]
-            p_entries.sort(key=lambda x: x.get('score', 0), reverse=True)
+            p_entries.sort(key=lambda x: (x.get('score', 0), _parse_entry_date(x)), reverse=True)
             p_entries = p_entries[:max_entries]
 
             if not p_entries:

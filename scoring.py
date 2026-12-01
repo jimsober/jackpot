@@ -1,6 +1,9 @@
-"""Shared scoring and board mechanics for Jackpot."""
+"""Shared scoring, dice, display, and board mechanics for Jackpot."""
 
+from collections import Counter
 from itertools import groupby
+import os
+import sys
 
 LINE_SCORES = {
     'C': {3: 30, 4: 60, 5: 120},
@@ -10,9 +13,30 @@ LINE_SCORES = {
 }
 
 TILE_BASE_VALUES = {'M': 100, 'B': 50, 'O': 40, 'C': 30}
-TILE_PROBABILITIES = {'C': 0.506, 'O': 0.360, 'B': 0.360, 'M': 0.235}
+# Exact probability that a single 4-die roll includes each tile in tile_choices (out of 1,296 outcomes)
+TILE_PROBABILITIES = {
+    'C': 656 / 1296,
+    'O': 466 / 1296,
+    'B': 466 / 1296,
+    'M': 304 / 1296,
+}
 INITIAL_SUPPLY = {'C': 35, 'O': 28, 'B': 28, 'M': 21}
 BONUS_SCORE = [30, 60, 120]
+
+# Die face mappings for 1-6:
+# White: 2 Orange, 2 Bell, 1 Cherry, 1 Money
+WHITE_DIE_FACES = ('O', 'B', 'C', 'O', 'B', 'M')
+# Yellow: 3 Cherry, 1 Orange, 1 Bell, 1 Money
+YELLOW_DIE_FACES = ('C', 'O', 'C', 'B', 'C', 'M')
+TILE_ORDER = ('C', 'O', 'B', 'M')
+
+TILE_ANSI_COLORS = {
+    'C': '\u001b[31m',
+    'O': '\u001b[38;5;208m',
+    'B': '\u001b[34m',
+    'M': '\u001b[32m',
+}
+ANSI_RESET = '\u001b[0m'
 
 LINES = [
     ('Row3', [(3, 0), (3, 1), (3, 2)]),
@@ -23,6 +47,78 @@ LINES = [
     ('DL4',  [(2, 0), (3, 1), (4, 2), (5, 3)]),
     ('DL5',  [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4)]),
 ]
+
+
+def supports_color():
+    """Return True if ANSI colors should be emitted to stdout."""
+    return os.environ.get('NO_COLOR') is None and hasattr(sys.stdout, 'isatty') and sys.stdout.isatty()
+
+
+def format_tile(tile):
+    """Return a tile symbol, colored with ANSI escapes when supported."""
+    if supports_color() and tile in TILE_ANSI_COLORS:
+        return f"{TILE_ANSI_COLORS[tile]}{tile}{ANSI_RESET}"
+    return str(tile)
+
+
+def format_tiles(tiles):
+    """Format a tile or sequence of tiles for terminal display."""
+    if isinstance(tiles, str):
+        return format_tile(tiles)
+    inner = ", ".join(f"'{format_tile(t)}'" for t in tiles)
+    return f"[{inner}]"
+
+
+def clear_screen():
+    """Clear the terminal screen without spawning a subprocess on POSIX terminals."""
+    if not (hasattr(sys.stdout, 'isatty') and sys.stdout.isatty()):
+        return
+    if os.name == 'nt':
+        os.system('cls')
+    else:
+        sys.stdout.write('\033[2J\033[H')
+        sys.stdout.flush()
+
+
+def sound_bell():
+    """Emit a terminal bell if stdout is an interactive terminal."""
+    if hasattr(sys.stdout, 'isatty') and sys.stdout.isatty():
+        sys.stdout.write('\a')
+        sys.stdout.flush()
+
+
+def create_empty_board():
+    """Return a fresh empty 5-row triangular rack plus pit slot at (5, 5)."""
+    return [
+        ['1 2 3 4 5 6'],
+        ['_'],
+        ['_', '_'],
+        ['_', '_', '_'],
+        ['_', '_', '_', '_'],
+        ['_', '_', '_', '_', '_', '_'],
+    ]
+
+
+def evaluate_dice_roll(white_dice, yellow_dice):
+    """Evaluate 2 white and 2 yellow die numbers (1-6) into (dice, tile_choices, double_tiles, empty_pit)."""
+    dice = [WHITE_DIE_FACES[d - 1] for d in white_dice] + [YELLOW_DIE_FACES[d - 1] for d in yellow_dice]
+    counts = Counter(dice)
+    double_tiles = False
+    empty_pit = False
+
+    if any(c == 4 for c in counts.values()):
+        double_tiles = True
+        empty_pit = True
+        tile_choices = list(TILE_ORDER)
+    elif any(c == 3 for c in counts.values()):
+        empty_pit = True
+        tile_choices = [t for t in TILE_ORDER if counts[t] == 3]
+    elif any(c == 2 for c in counts.values()):
+        tile_choices = [t for t in TILE_ORDER if counts[t] == 2]
+    else:
+        tile_choices = list(TILE_ORDER)
+
+    return dice, tile_choices, double_tiles, empty_pit
 
 
 def copy_board(board):

@@ -10,8 +10,6 @@ import json
 import logging
 from datetime import datetime
 import getpass
-from enum import IntEnum
-import os as _os
 import time
 from functools import lru_cache
 
@@ -24,6 +22,13 @@ from scoring import (
     LINES,
     INITIAL_SUPPLY,
     BONUS_SCORE,
+    TILE_ORDER,
+    clear_screen,
+    sound_bell,
+    format_tile,
+    format_tiles,
+    create_empty_board,
+    evaluate_dice_roll,
     copy_board,
     empty_cells_count,
     get_valid_cols,
@@ -32,10 +37,6 @@ from scoring import (
     calculate_rack_bonus,
     score_board,
 )
-
-
-def clear_screen():
-    os.system('cls' if os.name == 'nt' else 'clear')
 
 # Configuration persisted in config.json
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -118,17 +119,14 @@ def initialize_game(num_players):
 
 
 def initialize_rack(num_players):
-    rack = []
-    for i in range(num_players):
-        rack.append([['1 2 3 4 5 6'], ['_'], ['_', '_'], ['_', '_', '_'], ['_', '_', '_', '_'], ['_', '_', '_', '_', '_', '_']])
-    return rack
+    return [create_empty_board() for _ in range(num_players)]
 
 
 def initialize_round(num_players):
-    cherry_tiles = 35
-    orange_tiles = 28
-    bell_tiles = 28
-    money_tiles = 21
+    cherry_tiles = INITIAL_SUPPLY['C']
+    orange_tiles = INITIAL_SUPPLY['O']
+    bell_tiles = INITIAL_SUPPLY['B']
+    money_tiles = INITIAL_SUPPLY['M']
     h_jkpt = {}
     d_jkpt = {}
     cont_round = {}
@@ -149,23 +147,66 @@ def rack_score(player):
     return score_board(rack[player - 1])
 
 
+def describe_roll(dice, choices, doubles, empty):
+    """Return a short human-readable summary of special roll conditions."""
+    if doubles:
+        return "4-of-a-kind! Doubles (2 placements) + Pit unlocked!"
+    if empty:
+        return "3-of-a-kind! Pit unlocked!"
+    if len(choices) == 4:
+        return "All different! Choose any tile."
+    if len(choices) == 2:
+        return "Two pairs! Choose either tile."
+    return ""
+
+
+def _wait_for_enter(prompt="Press <Enter> to continue. "):
+    """Wait for Enter while gracefully handling EOF."""
+    try:
+        input(prompt)
+        return True
+    except EOFError:
+        return False
+    except Exception as e:
+        LOGGER.error(f"Error waiting for input: {e}")
+        return False
+
+
 def print_colored_supply(supply_dict):
     """Print supply counts with colored tiles for visualization."""
-    for tile, count in [('C', supply_dict.get('C', 0)), ('O', supply_dict.get('O', 0)),
-                        ('B', supply_dict.get('B', 0)), ('M', supply_dict.get('M', 0))]:
-        for _ in range(count):
-            colorize(tile)
-            print(" ", end='')
-        print("\r")
+    lines = []
+    for tile in TILE_ORDER:
+        count = supply_dict.get(tile, 0)
+        max_cnt = INITIAL_SUPPLY[tile]
+        label = f"  {format_tile(tile)} ({count:>2}/{max_cnt}):"
+        if count > 0:
+            tiles_str = " ".join(format_tile(tile) for _ in range(count))
+            lines.append(f"{label} {tiles_str}")
+        else:
+            lines.append(f"{label} (empty)")
+    print("\n".join(lines))
 
 
 def print_colored_scores(scores_list):
     """Print scores list aligned for player display."""
-    for i in range(len(scores_list)):
-        print(" " * (8 - len(str(scores_list[i]))), str(scores_list[i]), end=' ')
+    print(" ".join(f"{s:>8}" for s in scores_list), end=' ')
 
 
-def print_rack(h, d, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles):
+def _format_board_lines(board):
+    """Return formatted display lines for a single player's rack with Pit separator."""
+    lines = ["1 2 3 4 5 | Pit"]
+    for row in range(1, 6):
+        cells = board[row]
+        if row == 5:
+            main = " ".join(format_tile(v) if v in TILE_ORDER else v for v in cells[:5])
+            pit = format_tile(cells[5]) if cells[5] in TILE_ORDER else cells[5]
+            lines.append(f"{main} | {pit}")
+        else:
+            lines.append(" ".join(format_tile(v) if v in TILE_ORDER else v for v in cells))
+    return lines
+
+
+def print_rack(h, d, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles, last_action=None):
     clear_screen()
     game_dict = globals().get('game', {})
     bonus_dict = globals().get('player_bonus', {})
@@ -175,86 +216,66 @@ def print_rack(h, d, round, player, cherry_tiles, orange_tiles, bell_tiles, mone
     if not bonus_dict:
         bonus_dict = {i: [0, 0, 0] for i in range(n_plrs)}
     total = [0] * n_plrs
-    print("Round", end=' ')
-    for i in range(n_plrs):
-        print(" Player %s" % str(i + 1), end=' ')
-    print("\r")
-    for rnd in range(3):
-        print(" " * 3, str(rnd + 1), end=' ')
-        for plr in range(n_plrs):
-            print(" " * (8 - len(str(game_dict[plr][rnd]))), str(game_dict[plr][rnd]), end=' ')
-            total[plr] += game_dict[plr][rnd]
-        print("\r")
-        print(" " * 5, end=' ')
-        for plr in range(n_plrs):
-            print(" " * (8 - len(str(bonus_dict[plr][rnd]))), str(bonus_dict[plr][rnd]), end=' ')
-            total[plr] += bonus_dict[plr][rnd]
-        print("\r")
-    print("Total", end=' ')
-    for plr in range(n_plrs):
-        print(" " * (8 - len(str(total[plr]))), str(total[plr]), end=' ')
-    print("\r")
-    print()
 
-    # Print supply with colors
+    out = []
+    header = "Round  " + "  ".join(f"Player {i + 1:>2}" for i in range(n_plrs))
+    out.append(header)
+    for rnd in range(3):
+        row_scores = []
+        row_bonuses = []
+        for plr in range(n_plrs):
+            g_val = game_dict[plr][rnd]
+            b_val = bonus_dict[plr][rnd]
+            total[plr] += g_val + b_val
+            row_scores.append(f"{g_val:>9}")
+            row_bonuses.append(f"{b_val:>9}")
+        out.append(f"  {rnd + 1}    " + "  ".join(row_scores))
+        out.append("       " + "  ".join(row_bonuses))
+    out.append("Total  " + "  ".join(f"{t:>9}" for t in total))
+    out.append("")
+    print("\n".join(out))
+
+    # Print supply with numeric counts and colored tiles
     print_colored_supply({'C': cherry_tiles, 'O': orange_tiles, 'B': bell_tiles, 'M': money_tiles})
 
-    print()
-    print("Round %s > Player %s" % (str(round), str(player)))
-    print()
-    row = 0
-    while row < len(rack[player - 1]):
-        col = 0
-        while col < len(rack[player - 1][row]):
-            val = rack[player - 1][row][col]
-            if val in ("C", "O", "B", "M"):
-                colorize(val)
-                print(" ", end='')
-            else:
-                print(val, end=' ')
-            col += 1
-        print("\r")
-        row += 1
-    print()
-    score_results = rack_score(player)
-    score = score_results[0]
-    jackpot_H = score_results[1]
-    jackpot_D = score_results[2]
+    board_lines = _format_board_lines(rack[player - 1])
+    score, jackpot_H, jackpot_D = rack_score(player)
     if 'game' in globals() and game and (player - 1) in game:
         game[player - 1][round - 1] = score
-    print("Score: " + str(score))
-    print()
+
+    footer = [
+        "",
+        f"Round {round} > Player {player}",
+        "",
+        *board_lines,
+        "",
+        f"Score: {score}",
+        "",
+    ]
+    if last_action:
+        footer.extend(last_action)
+        footer.append("")
+    print("\n".join(footer), end='')
+
     if jackpot_H and not h[player - 1]:
         sound_bell()
+        print("Jackpot!!! (Horizontal)\n")
         if player == 1:
-            print("Jackpot!!!")
-            print()
             LOGGER.info(f"Player {player} hit horizontal jackpot")
-            try:
-                input("Press any key to continue.")
-            except Exception as e:
-                LOGGER.error(f"Error waiting for input: {e}")
+            _wait_for_enter("Press <Enter> to continue.")
             print()
         else:
-            print("Jackpot!!!")
-            print()
             bot_pause()
             LOGGER.info(f"Player {player} hit horizontal jackpot")
         h[player - 1] = True
     elif jackpot_D and not d[player - 1]:
         sound_bell()
+        print("Jackpot!!! (Diagonal)\n")
         if player == 1:
-            print("Jackpot!!!")
-            print()
             LOGGER.info(f"Player {player} hit diagonal jackpot")
-            try:
-                input("Press any key to continue.")
-            except Exception as e:
-                LOGGER.error(f"Error waiting for input: {e}")
+            _wait_for_enter("Press <Enter> to continue.")
             print()
         else:
-            print("Jackpot!!!")
-            print()
             bot_pause()
             LOGGER.info(f"Player {player} hit diagonal jackpot")
         d[player - 1] = True
@@ -262,60 +283,62 @@ def print_rack(h, d, round, player, cherry_tiles, orange_tiles, bell_tiles, mone
     return h, d
 
 
-def score_rack(round, rack, game, player_bonus, forfeit):
+def score_rack(round, rack, game, player_bonus, forfeit, supply=None):
     clear_screen()
     n_plrs = len(game) if game else len(rack)
     total = [0] * n_plrs
-    print("Round", end=' ')
-    for i in range(n_plrs):
-        print(" Player %s" % str(i + 1), end=' ')
-    print("\r")
+
+    out = []
+    out.append("Round  " + "  ".join(f"Player {i + 1:>2}" for i in range(n_plrs)))
     for rnd in range(3):
-        print(" " * 3, str(rnd + 1), end=' ')
+        row_scores = []
+        row_bonuses = []
         for plr in range(n_plrs):
-            print(" " * (8 - len(str(game[plr][rnd]))), str(game[plr][rnd]), end=' ')
-            total[plr] += game[plr][rnd]
-        print("\r")
-        print(" " * 5, end=' ')
-        for plr in range(n_plrs):
-            print(" " * (8 - len(str(player_bonus[plr][rnd]))), str(player_bonus[plr][rnd]), end=' ')
-            total[plr] += player_bonus[plr][rnd]
-        print("\r")
-    print("Total", end=' ')
-    for plr in range(n_plrs):
-        print(" " * (8 - len(str(total[plr]))), str(total[plr]), end=' ')
-    print("\r")
-    print()
+            g_val = game[plr][rnd]
+            b_val = player_bonus[plr][rnd]
+            total[plr] += g_val + b_val
+            row_scores.append(f"{g_val:>9}")
+            row_bonuses.append(f"{b_val:>9}")
+        out.append(f"  {rnd + 1}    " + "  ".join(row_scores))
+        out.append("       " + "  ".join(row_bonuses))
+    out.append("Total  " + "  ".join(f"{t:>9}" for t in total))
+    out.append("")
+    print("\n".join(out))
 
-    print_colored_supply({'C': cherry_tiles, 'O': orange_tiles, 'B': bell_tiles, 'M': money_tiles})
+    if supply is None:
+        supply = {
+            'C': globals().get('cherry_tiles', 0),
+            'O': globals().get('orange_tiles', 0),
+            'B': globals().get('bell_tiles', 0),
+            'M': globals().get('money_tiles', 0),
+        }
+    print_colored_supply(supply)
 
-    print()
-    print("Round %s > All Players" % str(round))
-    print()
+    print(f"\nRound {round} > All Players\n")
+
+    col_width = 18
+    # Plain-text visual widths per row in _format_board_lines:
+    # row 0: "1 2 3 4 5 | Pit" (15), row 1: 1, row 2: 3, row 3: 5, row 4: 7, row 5: "x x x x x | p" (13)
+    plain_widths = [15, 1, 3, 5, 7, 13]
+    player_boards = [_format_board_lines(rack[plr]) for plr in range(n_plrs)]
     for row in range(6):
-        for plr in range(len(game)):
-            col = 0
-            while col < len(rack[plr][row]):
-                val = rack[plr][row][col]
-                if val in ("C", "O", "B", "M"):
-                    colorize(val)
-                    print(" ", end='')
-                else:
-                    print(val, end='')
-                    print(" ", end='')
-                col += 1
-            print(" " * 3, end=' ')
-            if 1 <= row <= 4:
-                print(" " * (11 - (2 * row)), end=' ')
-        print("\r")
+        row_parts = []
+        for plr in range(n_plrs):
+            pad = col_width - plain_widths[row]
+            row_parts.append(player_boards[plr][row] + (" " * pad))
+        print("".join(row_parts))
+
     print()
-    for plr in range(len(game)):
-        print("Player %s" % str(plr + 1), end=' ')
-        print(" " * 6, end=' ')
-    print("\r")
+    print("".join(f"{'Player ' + str(plr + 1):<{col_width}}" for plr in range(n_plrs)))
+    print("".join(f"{'Round: ' + str(game[plr][round - 1]):<{col_width}}" for plr in range(n_plrs)))
+    print("".join(f"{'Bonus: ' + str(player_bonus[plr][round - 1]):<{col_width}}" for plr in range(n_plrs)))
+    print()
+
     if round < 3 and not forfeit:
         try:
-            forfeit_input = input("Press <Enter> to begin round %s or Q to quit: " % str(round + 1))
+            forfeit_input = input(f"Press <Enter> to begin round {round + 1} or Q to quit: ")
+        except EOFError:
+            return True
         except Exception as e:
             LOGGER.error(f"Error reading input: {e}")
             forfeit_input = ''
@@ -335,81 +358,9 @@ def col_choices(player, rack_data=None):
 
 
 def roll_dice():
-    dice = []
-    tile_choices = []
-    double_tiles = False
-    empty_pit = False
-    cherry_cnt = 0
-    orange_cnt = 0
-    bell_cnt = 0
-    money_cnt = 0
     white_dice = [random.randint(1, 6), random.randint(1, 6)]
     yellow_dice = [random.randint(1, 6), random.randint(1, 6)]
-    for die in white_dice:
-        if die == 1 or die == 4:
-            dice.append("O")
-            orange_cnt += 1
-        elif die == 2 or die == 5:
-            dice.append("B")
-            bell_cnt += 1
-        elif die == 3:
-            dice.append("C")
-            cherry_cnt += 1
-        elif die == 6:
-            dice.append("M")
-            money_cnt += 1
-    for die in yellow_dice:
-        if die == 1 or die == 3 or die == 5:
-            dice.append("C")
-            cherry_cnt += 1
-        elif die == 2:
-            dice.append("O")
-            orange_cnt += 1
-        elif die == 4:
-            dice.append("B")
-            bell_cnt += 1
-        elif die == 6:
-            dice.append("M")
-            money_cnt += 1
-    if cherry_cnt == 4 or orange_cnt == 4 or bell_cnt == 4 or money_cnt == 4:
-        double_tiles = True
-        empty_pit = True
-        tile_choices = ["C", "O", "B", "M"]
-    elif cherry_cnt == 3:
-        empty_pit = True
-        tile_choices = ["C"]
-    elif orange_cnt == 3:
-        empty_pit = True
-        tile_choices = ["O"]
-    elif bell_cnt == 3:
-        empty_pit = True
-        tile_choices = ["B"]
-    elif money_cnt == 3:
-        empty_pit = True
-        tile_choices = ["M"]
-    elif cherry_cnt == 2:
-        tile_choices.append("C")
-        if orange_cnt == 2:
-            tile_choices.append("O")
-        elif bell_cnt == 2:
-            tile_choices.append("B")
-        elif money_cnt == 2:
-            tile_choices.append("M")
-    elif orange_cnt == 2:
-        tile_choices.append("O")
-        if bell_cnt == 2:
-            tile_choices.append("B")
-        elif money_cnt == 2:
-            tile_choices.append("M")
-    elif bell_cnt == 2:
-        tile_choices.append("B")
-        if money_cnt == 2:
-            tile_choices.append("M")
-    elif money_cnt == 2:
-        tile_choices = ["M"]
-    elif cherry_cnt == 1 and orange_cnt == 1 and bell_cnt == 1 and money_cnt == 1:
-        tile_choices = ["C", "O", "B", "M"]
-    return dice, tile_choices, double_tiles, empty_pit
+    return evaluate_dice_roll(white_dice, yellow_dice)
 
 
 def update_supply(tile, delta, supply):
@@ -429,29 +380,34 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
     Handle all pit tile actions (use, remove, swap, keep) for a player.
     Returns updated valid_cols, h_jkpt, d_jkpt, swap flag, and supply counts.
     """
-    print("Your tile selection: ", end='')
-    colorize(choices)
-    print("\r")
-    print()
+    print(f"Your tile selection: {format_tiles(choices)}\n")
     LOGGER.info(f"Player {player} pit options: current={rack[player-1][5][5]}, choices={choices}")
     input_err = True
     while input_err:
         try:
             use_pit = input("Use (U), Remove (R), or Swap (S) pit tile ['%s'] or Not (N)? " % rack[player-1][5][5])
+        except EOFError:
+            LOGGER.warning("EOF reading pit action input; keeping pit tile")
+            break
         except Exception as e:
             LOGGER.error(f"Error reading pit action input: {e}")
             continue
         print()
-        use_pit_upper = use_pit.upper()
+        use_pit_upper = use_pit.strip().upper()
         if use_pit_upper == "U":
+            rack_cols = [c for c in valid_cols if c != 6]
+            if not rack_cols:
+                sound_bell()
+                print("No open rack columns (1-5) available to play the pit tile.")
+                _wait_for_enter()
+                print()
+                continue
             LOGGER.info(f"Player {player} uses pit tile {rack[player-1][5][5]}")
             input_err = False
-            cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
-                rack[player-1][5][5], 'POSITIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles)
             undo_tile = rack[player-1][5][5]
             rack[player-1][5][5] = '_'
             undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles = place_tile(
-                player, round, h_jkpt, d_jkpt, undo_tile, valid_cols, empty_cells(player),
+                player, round, h_jkpt, d_jkpt, undo_tile, rack_cols, empty_cells(player),
                 True, True, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
             if undo:
                 input_err = True
@@ -461,14 +417,10 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
                 (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player,
                                               cherry_tiles, orange_tiles, bell_tiles, money_tiles)
                 if empty_cells(player) > 0:
-                    print("Your roll: ", end='')
-                    colorize(roll)
-                    print("\r")
-                    print()
+                    print(f"Your roll: {format_tiles(roll)}\n")
                     if doubles and empty_cells(player) > 0:
                         sound_bell()
-                        print("Doubles!")
-                        print()
+                        print("Doubles!\n")
         elif use_pit_upper == "R":
             LOGGER.info(f"Player {player} removes pit tile {rack[player-1][5][5]}")
             input_err = False
@@ -478,14 +430,10 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
             valid_cols = col_choices(player)
             (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player,
                                           cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-            print("Your roll: ", end='')
-            colorize(roll)
-            print("\r")
-            print()
+            print(f"Your roll: {format_tiles(roll)}\n")
             if doubles:
                 sound_bell()
-                print("Doubles!")
-                print()
+                print("Doubles!\n")
         elif use_pit_upper == "S":
             # Swap means: return current pit tile to supply, then place ONE of the rolled tiles into the pit.
             # Filter rolled choices by supply availability so we don't go negative.
@@ -494,32 +442,29 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
                 sound_bell()
                 LOGGER.warning("Cannot swap pit tile: none of the rolled tiles are available in supply")
                 print("None of the rolled tiles are available in the supply to swap into the pit.")
-                try:
-                    input("Press <Enter> to continue. ")
-                except Exception as e:
-                    LOGGER.error(f"Error waiting for input: {e}")
+                _wait_for_enter()
                 print()
             else:
-                # Step 1: Return existing pit tile to supply
-                old_pit = rack[player-1][5][5]
-                cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
-                    old_pit, 'POSITIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-
-                # Step 2: Choose which rolled tile to place into pit (must be from available_swap_choices)
+                # Choose which rolled tile to place into pit (must be from available_swap_choices)
+                canceled = False
                 if len(available_swap_choices) == 1:
                     new_tile = available_swap_choices[0]
                 else:
                     sel_input_err = True
                     new_tile = None
                     while sel_input_err:
-                        print("Select a tile from ", end='')
-                        colorize(available_swap_choices)
                         try:
-                            selection = input(": ").strip().upper()
+                            selection = input(f"Select a tile from {format_tiles(available_swap_choices)} or enter Z to cancel: ").strip().upper()
+                        except EOFError:
+                            canceled = True
+                            break
                         except Exception as e:
                             LOGGER.error(f"Error reading swap selection input: {e}")
                             continue
                         print()
+                        if selection == "Z":
+                            canceled = True
+                            break
                         if selection in available_swap_choices:
                             new_tile = selection
                             sel_input_err = False
@@ -527,7 +472,13 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
                             sound_bell()
                             LOGGER.warning("Invalid pit swap selection")
 
-                # Step 3: Place the selected rolled tile into the pit and deduct from supply
+                if canceled:
+                    continue
+
+                # Return existing pit tile to supply, place selected rolled tile into pit, deduct from supply
+                old_pit = rack[player-1][5][5]
+                cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
+                    old_pit, 'POSITIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles)
                 rack[player-1][5][5] = new_tile
                 cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
                     new_tile, 'NEGATIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles)
@@ -538,14 +489,10 @@ def handle_pit_action(player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, 
                 valid_cols = col_choices(player)
                 (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player,
                                               cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                print("Your roll: ", end='')
-                colorize(roll)
-                print("\r")
-                print()
+                print(f"Your roll: {format_tiles(roll)}\n")
                 if doubles:
                     sound_bell()
-                    print("Doubles!")
-                    print()
+                    print("Doubles!\n")
         elif use_pit_upper == "N":
             LOGGER.info(f"Player {player} keeps pit tile as is")
             input_err = False
@@ -563,7 +510,6 @@ def select_tiles(player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, ro
     Returns updated valid_cols, undo flag, and updated supply counts.
     """
     undo = False
-    # Prepare supply tuple or dict from context or parameters
     if context is not None:
         supply_args = (context.get('cherry_tiles', 0), context.get('orange_tiles', 0),
                        context.get('bell_tiles', 0), context.get('money_tiles', 0))
@@ -577,18 +523,13 @@ def select_tiles(player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, ro
         sound_bell()
         LOGGER.warning(f"No rolled tiles available in supply: {choices}")
         print("All rolled tile options are currently in play and unavailable in supply.")
-        try:
-            input("Press <Enter> to continue. ")
-        except Exception as e:
-            LOGGER.error(f"Error waiting for input: {e}")
+        _wait_for_enter()
         print()
         valid_cols = col_choices(player)
         return valid_cols, undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles
 
-    if len(available_choices) == 1 and not swap:
-        print("Your tile selection is ['", end='')
-        colorize(available_choices[0])
-        print("'].\n")
+    if len(available_choices) == 1:
+        print(f"Your tile selection is ['{format_tile(available_choices[0])}'].\n")
         undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles = place_tile(
             player, round, h_jkpt, d_jkpt, available_choices[0], valid_cols, empty_cells(player),
             False, False, cherry_tiles, orange_tiles, bell_tiles, money_tiles,
@@ -596,10 +537,11 @@ def select_tiles(player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, ro
     elif len(available_choices) > 1 and not swap:
         sel_input_err = True
         while sel_input_err:
-            print("Select a tile from ", end='')
-            colorize(available_choices)
             try:
-                selection = input(": ").strip().upper()
+                selection = input(f"Select a tile from {format_tiles(available_choices)}: ").strip().upper()
+            except EOFError:
+                LOGGER.warning("EOF reading tile selection input")
+                break
             except Exception as e:
                 LOGGER.error(f"Error reading tile selection input: {e}")
                 continue
@@ -613,14 +555,6 @@ def select_tiles(player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, ro
             else:
                 sound_bell()
                 LOGGER.warning(f"Invalid tile selection: {selection}")
-    elif len(available_choices) == 1 and swap:
-        print("Your tile selection is ['", end='')
-        colorize(available_choices[0])
-        print("'].\n")
-        undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles = place_tile(
-            player, round, h_jkpt, d_jkpt, available_choices[0], valid_cols, empty_cells(player),
-            False, False, cherry_tiles, orange_tiles, bell_tiles, money_tiles,
-        )
     else:
         undo = False
 
@@ -632,7 +566,7 @@ def place_tile(player, round, h_jkpt, d_jkpt, tile, valid_cols, empty_cells,
                undoable, place_pit, cherry_tiles, orange_tiles, bell_tiles, money_tiles, context=None):
     """
     Place a tile on the board.
-    Uses supply counts from context if provided, else from parameters.
+    When place_pit is True, moves the tile from the pit to the rack without altering supply.
     Returns undo flag and updated supply counts.
     """
     undo = False
@@ -643,53 +577,37 @@ def place_tile(player, round, h_jkpt, d_jkpt, tile, valid_cols, empty_cells,
         try:
             if len(valid_cols) == 1:
                 if show_tile_sel:
-                    print("Your tile choice: ['", end='')
-                    colorize(tile)
-                    print("']")
-                    print()
+                    print(f"Your tile choice: ['{format_tile(tile)}']\n")
                 if undoable:
                     do_undo = input("Your column selection is %s. Press <Enter> to continue or Z to undo. " % str(valid_cols[0]))
                 else:
-                    input("Your column selection is %s. Press any key to continue. " % str(valid_cols[0]))
+                    do_undo = ""
+                    input("Your column selection is %s. Press <Enter> to continue. " % str(valid_cols[0]))
                 print()
-                if undoable and do_undo.upper() == "Z":
+                if undoable and do_undo.strip().upper() == "Z":
                     pla_input_err = False
                     undo = True
                     LOGGER.info("Placement undone by user")
                 else:
-                    if rack[player-1][5][valid_cols[0] - 1] == '_':
-                        rack[player-1][5][valid_cols[0] - 1] = tile
-                        LOGGER.info(f"Player {player} placed {tile} in column {valid_cols[0]}")
+                    col_num = valid_cols[0]
+                    ok, _, _ = drop_tile(rack[player - 1], col_num, tile)
+                    if ok:
+                        LOGGER.info(f"Player {player} placed {tile} in column {col_num}")
                         pla_input_err = False
-                    elif rack[player-1][4][valid_cols[0] - 1] == '_':
-                        rack[player-1][4][valid_cols[0] - 1] = tile
-                        LOGGER.info(f"Player {player} placed {tile} in column {valid_cols[0]}")
-                        pla_input_err = False
-                    elif rack[player-1][3][valid_cols[0] - 1] == '_':
-                        rack[player-1][3][valid_cols[0] - 1] = tile
-                        LOGGER.info(f"Player {player} placed {tile} in column {valid_cols[0]}")
-                        pla_input_err = False
-                    elif rack[player-1][2][valid_cols[0] - 1] == '_':
-                        rack[player-1][2][valid_cols[0] - 1] = tile
-                        LOGGER.info(f"Player {player} placed {tile} in column {valid_cols[0]}")
-                        pla_input_err = False
-                    elif rack[player-1][1][valid_cols[0] - 1] == '_':
-                        rack[player-1][1][valid_cols[0] - 1] = tile
-                        LOGGER.info(f"Player {player} placed {tile} in column {valid_cols[0]}")
-                        pla_input_err = False
-                    cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(tile, 'NEGATIVE',
-                                                                                   cherry_tiles, orange_tiles, bell_tiles,
-                                                                                   money_tiles)
+                        if place_pit:
+                            rack[player - 1][5][5] = '_'
+                        else:
+                            cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
+                                tile, 'NEGATIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
+                            )
+                        print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
             else:
                 if show_tile_sel:
-                    print("Your tile choice: ['", end='')
-                    colorize(tile)
-                    print("']")
-                    print()
+                    print(f"Your tile choice: ['{format_tile(tile)}']\n")
                 if undoable:
-                    placement = input("Select a column from %s or enter Z to undo: " % valid_cols)
+                    placement = input("Select a column from %s or enter Z to undo: " % valid_cols).strip()
                 else:
-                    placement = input("Select a column from %s: " % valid_cols)
+                    placement = input("Select a column from %s: " % valid_cols).strip()
                 print()
                 if undoable and placement.upper() == "Z":
                     pla_input_err = False
@@ -706,56 +624,43 @@ def place_tile(player, round, h_jkpt, d_jkpt, tile, valid_cols, empty_cells,
                         show_tile_sel = True
                         sound_bell()
                         LOGGER.warning(f"Invalid column selection: {placement}")
+                        continue
+                    col_num = int(placement)
+                    ok, undo_place, placement_int = drop_tile(rack[player - 1], col_num, tile)
+                    if not ok:
+                        show_tile_sel = True
+                        sound_bell()
+                        continue
+                    LOGGER.info(f"Player {player} placed {tile} in column {col_num}")
+                    pla_input_err = False
+                    if place_pit:
+                        rack[player - 1][5][5] = '_'
                     else:
-                        placement_int = int(placement) - 1
-                        if rack[player-1][5][placement_int] == '_':
-                            rack[player-1][5][placement_int] = tile
-                            LOGGER.info(f"Player {player} placed {tile} in column {int(placement_int)+1}")
-                            pla_input_err = False
-                            undo_place = 5
-                        elif rack[player-1][4][placement_int] == '_':
-                            rack[player-1][4][placement_int] = tile
-                            LOGGER.info(f"Player {player} placed {tile} in column {int(placement_int)+1}")
-                            pla_input_err = False
-                            undo_place = 4
-                        elif rack[player-1][3][placement_int] == '_':
-                            rack[player-1][3][placement_int] = tile
-                            LOGGER.info(f"Player {player} placed {tile} in column {int(placement_int)+1}")
-                            pla_input_err = False
-                            undo_place = 3
-                        elif rack[player-1][2][placement_int] == '_':
-                            rack[player-1][2][placement_int] = tile
-                            LOGGER.info(f"Player {player} placed {tile} in column {int(placement_int)+1}")
-                            pla_input_err = False
-                            undo_place = 2
-                        elif rack[player-1][1][placement_int] == '_':
-                            rack[player-1][1][placement_int] = tile
-                            LOGGER.info(f"Player {player} placed {tile} in column {int(placement_int)+1}")
-                            pla_input_err = False
-                            undo_place = 1
-                        if place_pit:
-                            rack[player-1][5][5] = '_'
+                        cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
+                            tile, 'NEGATIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
+                        )
                     print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                if undo or pla_input_err:
-                    pass
-                else:
-                    cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(tile, 'NEGATIVE',
-                                                                                   cherry_tiles, orange_tiles, bell_tiles,
-                                                                                   money_tiles)
-                    sure = input("Player %s, you have selected column %s. Press <Enter> to continue or Z to undo. " %
-                                 (str(player), str(int(placement_int) + 1)))
-                    if sure.upper() == "Z":
+
+                    sure = input(
+                        "Player %s, you have selected column %s. Press <Enter> to continue or Z to undo. " %
+                        (str(player), str(col_num))
+                    )
+                    if sure.strip().upper() == "Z":
                         pla_input_err = True
                         show_tile_sel = True
-                        rack[player-1][undo_place][placement_int] = '_'
+                        rack[player - 1][undo_place][placement_int] = '_'
                         if place_pit:
-                            rack[player-1][5][5] = tile
+                            rack[player - 1][5][5] = tile
                         else:
-                            cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(tile, 'POSITIVE',
-                                                                                           cherry_tiles, orange_tiles,
-                                                                                           bell_tiles, money_tiles)
+                            cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
+                                tile, 'POSITIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
+                            )
                         print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
                         LOGGER.info("Placement undone by user confirmation")
+        except EOFError:
+            LOGGER.warning("EOF in place_tile input loop")
+            undo = True
+            break
         except Exception as e:
             LOGGER.error(f"Unexpected error in place_tile input loop: {e}")
             continue
@@ -797,28 +702,13 @@ def transact(tile, sign, cherry_tiles, orange_tiles, bell_tiles, money_tiles):
     return cherry_tiles, orange_tiles, bell_tiles, money_tiles
 
 
-ROLL_PROBS = {
-    # based on exact enumeration over 1296 outcomes
-    # Probability a single roll yields at least one selectable tile of type t.
-}
-
-# Precompute from known dice mapping: these values are derived from rolls.py enumeration
-# For simplicity of integration, approximate with empirical constants if file not available.
-DEFAULT_ROLL_AT_LEAST_ONE = {
-    'C': 0.6666666667,
-    'O': 0.5,
-    'B': 0.5,
-    'M': 0.3333333333,
-}
-
-
 def lookup_roll_probability(tile, k):
-    # Probability of getting at least k of tile 'tile' in a future sequence of rolls is complex; as a first step, use per-roll at-least-one and binomial over trials.
-    # This improves base p from naive 0.25 to exact per-roll choice probability.
-    base = DEFAULT_ROLL_AT_LEAST_ONE.get(tile, 0.25)
+    # Exact per-roll choice probability derived from all 1,296 4-die outcomes.
+    base = TILE_PROBABILITIES.get(tile, 0.25)
     return base if k <= 1 else max(0.0, base ** k)
 
 
+@lru_cache(maxsize=4096)
 def completion_probability(tile, needed, trials, supply_available):
     if needed <= 0:
         return 1.0
@@ -841,14 +731,13 @@ def _supply_to_tuple(supply):
     return tuple(sorted(supply.items()))
 
 
-@lru_cache(maxsize=256)
-def _evaluate_potential_score_cached(board_tuple, supply_tuple, alpha):
+@lru_cache(maxsize=4096)
+def _evaluate_potential_score_cached(board_tuple, supply_tuple):
     """
     Memoized internal evaluation function for board potential score.
     Uses tuple representations of board and supply for caching efficiency.
     """
-    # Convert tuples back to dict/list structures for internal use
-    board = [list(row) for row in board_tuple]
+    board = board_tuple
     supply = dict(supply_tuple)
 
     actual_score, _, _ = score_board(board)
@@ -923,7 +812,6 @@ def _evaluate_potential_score_cached(board_tuple, supply_tuple, alpha):
     else:
         pit_val = 25.0
 
-    # Opponent penalty is omitted here due to caching limitation
     return actual_score + line_potential + rack_bonus_ev + pit_val
 
 
@@ -934,7 +822,7 @@ def evaluate_potential_score(board, supply, opponent_boards=None, alpha=BOT_DEFE
     """
     board_tuple = _board_to_tuple(board)
     supply_tuple = _supply_to_tuple(supply)
-    return _evaluate_potential_score_cached(board_tuple, supply_tuple, alpha)
+    return _evaluate_potential_score_cached(board_tuple, supply_tuple)
 
 
 def _estimate_board_ev(board, supply):
@@ -977,21 +865,23 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
     best_final_board = None
     best_final_supply = None
 
-    opps = [rb for idx, rb in enumerate(globals().get('rack', [])) if rb is not board] if all_boards is None else [
+    opps = [rb for rb in globals().get('rack', []) if rb is not board] if all_boards is None else [
         rb for rb in all_boards if rb is not board]
 
-    sensitivity = {t: 0.0 for t in ['C', 'O', 'B', 'M']}
-    if alpha > 0:
+    sensitivity = {t: 0.0 for t in TILE_ORDER}
+    if alpha > 0 and opps:
+        opp_base_evs = [_estimate_board_ev(ob, supply) for ob in opps]
         for t in sensitivity.keys():
             if supply.get(t, 0) > 0:
                 s_less = supply.copy()
                 s_less[t] -= 1
                 delta = 0.0
-                for ob in opps:
-                    delta += max(0.0, _estimate_board_ev(ob, s_less) - _estimate_board_ev(ob, supply))
+                for ob, base_ev in zip(opps, opp_base_evs):
+                    delta += max(0.0, base_ev - _estimate_board_ev(ob, s_less))
                 sensitivity[t] = delta
 
     pit_actions = get_possible_pit_actions(board, choices, supply, empty)
+    unique_choices = list(dict.fromkeys(choices))
 
     for pit_act in pit_actions:
         b1 = copy_board(board)
@@ -1042,7 +932,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                     best_final_supply = s1
             else:
                 valid_cols = get_valid_cols(b1)
-                valid_choices = [t for t in set(choices) if s1.get(t, 0) > 0]
+                valid_choices = [t for t in unique_choices if s1.get(t, 0) > 0]
                 if not valid_choices or not valid_cols:
                     val = evaluate_potential_score(b1, s1, opponent_boards=opps, alpha=alpha)
                     if val > best_eval:
@@ -1059,7 +949,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                             if ok:
                                 s2[t] -= 1
                                 tb = 0.001 * TILE_BASE_VALUES.get(t, 0)
-                                val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) - alpha * sensitivity.get(t, 0.0) + tb
+                                val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) + alpha * sensitivity.get(t, 0.0) + tb
                                 if val > best_eval:
                                     best_eval = val
                                     best_play = (pit_act, [(t, col)])
@@ -1076,7 +966,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                     best_final_supply = s1
             else:
                 valid_cols_1 = get_valid_cols(b1)
-                valid_choices_1 = [t for t in set(choices) if s1.get(t, 0) > 0]
+                valid_choices_1 = [t for t in unique_choices if s1.get(t, 0) > 0]
                 if not valid_choices_1 or not valid_cols_1:
                     val = evaluate_potential_score(b1, s1, opponent_boards=opps, alpha=alpha)
                     if val > best_eval:
@@ -1085,6 +975,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                         best_final_board = b1
                         best_final_supply = s1
                 else:
+                    seen_unordered = set()
                     for t1 in valid_choices_1:
                         for col1 in valid_cols_1:
                             b2 = copy_board(b1)
@@ -1095,7 +986,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                             s2[t1] -= 1
 
                             if empty_cells_count(b2) == 0:
-                                val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) - alpha * sensitivity.get(t1, 0.0)
+                                val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) + alpha * sensitivity.get(t1, 0.0)
                                 if val > best_eval:
                                     best_eval = val
                                     best_play = (pit_act, [(t1, col1)])
@@ -1103,9 +994,9 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                                     best_final_supply = s2
                             else:
                                 valid_cols_2 = get_valid_cols(b2)
-                                valid_choices_2 = [t for t in set(choices) if s2.get(t, 0) > 0]
+                                valid_choices_2 = [t for t in unique_choices if s2.get(t, 0) > 0]
                                 if not valid_choices_2 or not valid_cols_2:
-                                    val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) - alpha * sensitivity.get(t1, 0.0)
+                                    val = evaluate_potential_score(b2, s2, opponent_boards=opps, alpha=alpha) + alpha * sensitivity.get(t1, 0.0)
                                     if val > best_eval:
                                         best_eval = val
                                         best_play = (pit_act, [(t1, col1)])
@@ -1114,13 +1005,18 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
                                 else:
                                     for t2 in valid_choices_2:
                                         for col2 in valid_cols_2:
+                                            if col1 != col2:
+                                                pair_key = ((col1, t1), (col2, t2)) if col1 < col2 else ((col2, t2), (col1, t1))
+                                                if pair_key in seen_unordered:
+                                                    continue
+                                                seen_unordered.add(pair_key)
                                             b3 = copy_board(b2)
                                             s3 = s2.copy()
                                             ok2, _, _ = drop_tile(b3, col2, t2)
                                             if ok2:
                                                 s3[t2] -= 1
                                                 tb = 0.001 * (TILE_BASE_VALUES.get(t1, 0) + TILE_BASE_VALUES.get(t2, 0))
-                                                val = evaluate_potential_score(b3, s3, opponent_boards=opps, alpha=alpha) - alpha * (
+                                                val = evaluate_potential_score(b3, s3, opponent_boards=opps, alpha=alpha) + alpha * (
                                                         sensitivity.get(t1, 0.0) + sensitivity.get(t2, 0.0)) + tb
                                                 if val > best_eval:
                                                     best_eval = val
@@ -1131,7 +1027,7 @@ def find_best_play(board, choices, doubles, empty, supply, all_boards=None, alph
     return best_play, best_eval, best_final_board, best_final_supply
 
 
-def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, roll, empty, cherry_tiles, orange_tiles, bell_tiles, money_tiles, interactive=True):
+def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_jkpt, d_jkpt, roll, empty, cherry_tiles, orange_tiles, bell_tiles, money_tiles, interactive=True, silent=False):
     current_supply = {
         'C': cherry_tiles,
         'O': orange_tiles,
@@ -1141,21 +1037,25 @@ def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_
     board = rack[player - 1]
 
     best_play, best_eval, best_final_board, best_final_supply = find_best_play(
-        board, choices, doubles, empty, current_supply
+        board, choices, doubles, empty, current_supply, all_boards=rack
     )
 
     LOGGER.debug(f"robot player {player} selected play: {best_play} with eval score: {best_eval:.2f}")
 
-    if not interactive:
-        print(f"🤖 Player {player} rolls ", end='')
-        colorize(roll)
-        print(" resulting in ", end='')
-        colorize(choices)
-        print(".")
-        if doubles:
-            sound_bell()
-            print("Doubles!")
-            print()
+    show_live = (not interactive) and (not silent)
+    bot_actions = []
+
+    if show_live:
+        roll_line = f"🤖 Player {player} rolls {format_tiles(roll)} resulting in {format_tiles(choices)}."
+        bot_actions.append(roll_line)
+        print(roll_line)
+        roll_note = describe_roll(roll, choices, doubles, empty)
+        if roll_note:
+            if doubles:
+                sound_bell()
+            bot_actions.append(roll_note)
+            print(roll_note)
+        print()
         bot_pause()
 
     if best_play is not None:
@@ -1169,33 +1069,42 @@ def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_
                     pt, 'POSITIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
                 )
                 rack[player - 1][5][5] = '_'
-                if interactive:
+                if silent:
+                    pass
+                elif interactive:
                     sound_bell()
                     print()
-                    try:
-                        input(f"Player {player} empties pit tile. ")
-                    except Exception as e:
-                        LOGGER.error(f"Error waiting for input: {e}")
+                    _wait_for_enter(f"Player {player} empties pit tile. ")
                 else:
                     sound_bell()
-                    print(f"🤖 Player {player} removed Pit tile [{pt}].")
+                    msg = f"🤖 Player {player} removed Pit tile [{format_tile(pt)}]."
+                    bot_actions.append(msg)
+                    (h_jkpt, d_jkpt) = print_rack(
+                        h_jkpt, d_jkpt, round, player,
+                        cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+                        last_action=bot_actions,
+                    )
                     bot_pause()
             elif act_type == 'USE':
                 col = pit_act[1]
                 pt = rack[player - 1][5][5]
                 rack[player - 1][5][5] = '_'
                 ok, r, c = drop_tile(rack[player - 1], col, pt)
-                drop_tile(rack[player - 1], col, pt)
-                if interactive:
+                if silent:
+                    pass
+                elif interactive:
                     sound_bell()
                     print()
-                    try:
-                        input(f"Player {player} plays pit tile. ")
-                    except Exception as e:
-                        LOGGER.error(f"Error waiting for input: {e}")
+                    _wait_for_enter(f"Player {player} plays pit tile. ")
                 elif ok:
                     sound_bell()
-                    print(f"🤖 Player {player} used Pit tile [{pt}] in Column {col} (Row {r}).")
+                    msg = f"🤖 Player {player} used Pit tile [{format_tile(pt)}] in Column {col} (Row {r})."
+                    bot_actions.append(msg)
+                    (h_jkpt, d_jkpt) = print_rack(
+                        h_jkpt, d_jkpt, round, player,
+                        cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+                        last_action=bot_actions,
+                    )
                     bot_pause()
             elif act_type == 'SWAP':
                 tile = pit_act[1]
@@ -1207,16 +1116,21 @@ def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_
                 cherry_tiles, orange_tiles, bell_tiles, money_tiles = transact(
                     tile, 'NEGATIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
                 )
-                if interactive:
+                if silent:
+                    pass
+                elif interactive:
                     sound_bell()
                     print()
-                    try:
-                        input(f"Player {player} swaps pit tile. ")
-                    except Exception as e:
-                        LOGGER.error(f"Error waiting for input: {e}")
+                    _wait_for_enter(f"Player {player} swaps pit tile. ")
                 else:
                     sound_bell()
-                    print(f"🤖 Player {player} swapped Pit tile [{pt}] with rolled [{tile}].")
+                    msg = f"🤖 Player {player} swapped Pit tile [{format_tile(pt)}] with rolled [{format_tile(tile)}]."
+                    bot_actions.append(msg)
+                    (h_jkpt, d_jkpt) = print_rack(
+                        h_jkpt, d_jkpt, round, player,
+                        cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+                        last_action=bot_actions,
+                    )
                     bot_pause()
         for tile, col in placements:
             ok, r, c = drop_tile(rack[player - 1], col, tile)
@@ -1225,9 +1139,23 @@ def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_
                     tile, 'NEGATIVE', cherry_tiles, orange_tiles, bell_tiles, money_tiles
                 )
                 LOGGER.debug(f"Player {player} placed {tile} in column {col} at ({r}, {c})")
-                if not interactive:
-                    print(f"🤖 Player {player} placed [{tile}] in Column {col} (Row {r}).")
+                if show_live:
+                    loc = "Pit" if col == 6 else f"Column {col} (Row {r})"
+                    msg = f"🤖 Player {player} placed [{format_tile(tile)}] in {loc}."
+                    bot_actions.append(msg)
+                    (h_jkpt, d_jkpt) = print_rack(
+                        h_jkpt, d_jkpt, round, player,
+                        cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+                        last_action=bot_actions,
+                    )
                     bot_pause()
+
+    if show_live and not placements and (best_play is None or best_play[0] is None or best_play[0][0] == 'KEEP'):
+        (h_jkpt, d_jkpt) = print_rack(
+            h_jkpt, d_jkpt, round, player,
+            cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+            last_action=bot_actions,
+        )
 
     valid_cols = get_valid_cols(rack[player - 1])
     return valid_cols, rack, preferences, h_jkpt, d_jkpt, cherry_tiles, orange_tiles, bell_tiles, money_tiles
@@ -1282,7 +1210,8 @@ def simulate_game(num_players=4, starting_player=None):
 
                 valid_cols, rack, preferences, h_jkpt, d_jkpt, c, o, b, m = auto_play(
                     current_player, rack, preferences, rnd, choices, valid_cols,
-                    doubles, h_jkpt, d_jkpt, roll, empty, c, o, b, m, interactive=False
+                    doubles, h_jkpt, d_jkpt, roll, empty, c, o, b, m,
+                    interactive=False, silent=True
                 )
 
                 score, has_h, has_d = score_board(rack[current_player - 1])
@@ -1456,37 +1385,7 @@ def print_simulation_report(stats):
 
 
 def colorize(tiles):
-    if isinstance(tiles, str):
-        if tiles == "C":
-            print(u"\u001b[31m" + str(tiles) + u"\u001b[0m", end='')
-        elif tiles == "O":
-            print(u"\u001b[38;5;208m" + str(tiles) + u"\u001b[0m", end='')
-        elif tiles == "B":
-            print(u"\u001b[34m" + str(tiles) + u"\u001b[0m", end='')
-        elif tiles == "M":
-            print(u"\u001b[32m" + str(tiles) + u"\u001b[0m", end='')
-    else:
-        tile_cnt = 0
-        print("[", end='')
-        for tile in tiles:
-            tile_cnt += 1
-            print("'", end='')
-            if tile == "C":
-                print(u"\u001b[31m" + tile + u"\u001b[0m", end='')
-            elif tile == "O":
-                print(u"\u001b[38;5;208m" + tile + u"\u001b[0m", end='')
-            elif tile == "B":
-                print(u"\u001b[34m" + tile + u"\u001b[0m", end='')
-            elif tile == "M":
-                print(u"\u001b[32m" + tile + u"\u001b[0m", end='')
-            print("'", end='')
-            if tile_cnt < len(tiles):
-                print(", ", end='')
-        print("]", end='')
-
-
-def sound_bell():
-    sys.stdout.write('\a')
+    sys.stdout.write(format_tiles(tiles))
     sys.stdout.flush()
 
 
@@ -1522,9 +1421,6 @@ if __name__ == "__main__":
         except (ValueError, TypeError):
             LOGGER.warning("Invalid --bot-turn-pause value; keeping configured botTurnPause")
 
-    # Only parse once to avoid double parse
-    # args = parser.parse_args()  # Removed duplicate call
-
     if args.leaderboard:
         clear_screen()
         print_leaderboard()
@@ -1545,195 +1441,184 @@ if __name__ == "__main__":
     while play_again:
         clear_screen()
         LOGGER.info(f"Starting game with log level {active_level.name}")
-        players_input_err = True
-        while players_input_err:
+        num_players = None
+        while num_players is None:
             try:
-                num_players = input("Enter number of players (2 - 4): ")
+                raw_players = input("Enter number of players (2 - 4): ").strip()
                 print()
-                if str(num_players) not in ["2", "3", "4"]:
+                if raw_players not in ("2", "3", "4"):
                     sound_bell()
-                    LOGGER.warning(f"Invalid players input: {num_players}")
+                    LOGGER.warning(f"Invalid players input: {raw_players}")
                 else:
-                    num_players = int(num_players)
-                    players_input_err = False
+                    num_players = int(raw_players)
                     LOGGER.info(f"Players selected: {num_players}")
+            except EOFError:
+                play_again = False
+                break
             except Exception as e:
                 LOGGER.error(f"Error reading number of players input: {e}")
                 sound_bell()
+        if not play_again:
+            break
+
         game, player_bonus, player = initialize_game(num_players)
-        try:
-            input("Player %s goes first! Press any key to continue. " % str(player))
-        except Exception as e:
-            LOGGER.error(f"Error waiting for initial continue input: {e}")
+        if not _wait_for_enter(f"Player {player} goes first! Press <Enter> to continue. "):
+            break
         LOGGER.info(f"Player {player} will go first")
         forfeit = False
+        last_round = 1
+        last_supply = INITIAL_SUPPLY.copy()
 
         # round loop
         for round in range(1, 4):
-            if not forfeit:
-                rack = initialize_rack(num_players)
-                (h_jkpt, d_jkpt, cont_round, preferences, cherry_tiles, orange_tiles, bell_tiles, money_tiles) = initialize_round(num_players)
-                LOGGER.info(f"Round {round} start. Supply C={cherry_tiles}, O={orange_tiles}, B={bell_tiles}, M={money_tiles}. Starting player: {player}")
-                LOGGER.debug(f"preferences is {preferences}")
-                continue_round = any(cont_round.values())
+            if forfeit:
+                break
+            last_round = round
+            rack = initialize_rack(num_players)
+            (h_jkpt, d_jkpt, cont_round, preferences, cherry_tiles, orange_tiles, bell_tiles, money_tiles) = initialize_round(num_players)
+            LOGGER.info(f"Round {round} start. Supply C={cherry_tiles}, O={orange_tiles}, B={bell_tiles}, M={money_tiles}. Starting player: {player}")
+            continue_round = any(cont_round.values())
 
-                # player loop
-                while continue_round and not forfeit:
-                    if empty_cells(player) > 0:
-                        (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                        if player == 1:
-                            try:
-                                input("Player %s, press any key to roll dice: " % str(player))
-                            except Exception as e:
-                                LOGGER.error(f"Error waiting for roll dice input: {e}")
-                            print()
+            # player loop
+            while continue_round and not forfeit:
+                if empty_cells(player) > 0:
+                    (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
+                    if player == 1:
+                        if not _wait_for_enter(f"Player {player}, press <Enter> to roll dice: "):
+                            forfeit = True
+                            break
+                        print()
 
-                        (roll, choices, doubles, empty) = roll_dice()
-                        LOGGER.info(f"Player {player} rolled {roll}; choices={choices}; doubles={doubles}; pitEmpty={empty}")
-                        valid_cols = col_choices(player)
-                        if player == 1:
-                            print("Your roll: ", end='')
-                            colorize(roll)
-                            print("\r")
-                            print()
+                    (roll, choices, doubles, empty) = roll_dice()
+                    LOGGER.info(f"Player {player} rolled {roll}; choices={choices}; doubles={doubles}; pitEmpty={empty}")
+                    valid_cols = col_choices(player)
+                    if player == 1:
+                        print(f"Your roll: {format_tiles(roll)}\n")
+                        roll_note = describe_roll(roll, choices, doubles, empty)
+                        if roll_note:
                             if doubles:
                                 sound_bell()
-                                print("Doubles!")
-                                print()
-                            num_plays = 2 if doubles else 1
+                            print(f"{roll_note}\n")
+                        num_plays = 2 if doubles else 1
 
-                            swap = False
-                            if rack[player-1][5][5] != '_' and empty:
-                                sound_bell()
-                                print("You have the option to play or remove the pit tile!")
-                                print()
-                                valid_cols, h_jkpt, d_jkpt, swap, cherry_tiles, orange_tiles, bell_tiles, money_tiles = handle_pit_action(
-                                    player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, swap,
-                                    cherry_tiles, orange_tiles, bell_tiles, money_tiles, doubles=doubles)
-                                if swap:
-                                    num_plays -= 1
-                                    swap = False
+                        swap = False
+                        if rack[player-1][5][5] != '_' and empty:
+                            sound_bell()
+                            print("You have the option to play or remove the pit tile!\n")
+                            valid_cols, h_jkpt, d_jkpt, swap, cherry_tiles, orange_tiles, bell_tiles, money_tiles = handle_pit_action(
+                                player, round, choices, valid_cols, h_jkpt, d_jkpt, roll, swap,
+                                cherry_tiles, orange_tiles, bell_tiles, money_tiles, doubles=doubles)
+                            if swap:
+                                num_plays -= 1
+                                swap = False
 
-                            play_cnt = 1
-                            while play_cnt <= num_plays:
-                                if empty_cells(player) == 0:
-                                    play_cnt += 1
-                                elif empty_cells(player) > 0:
-                                    undo = True
-                                    while undo:
-                                        valid_cols, undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles = select_tiles(
-                                            player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt,
-                                            roll, swap, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                                    play_cnt += 1
-                                    (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player,
-                                                                  cherry_tiles, orange_tiles, bell_tiles,
-                                                                  money_tiles)
-                        else:
-                            valid_cols, rack, preferences, h_jkpt, d_jkpt, cherry_tiles, orange_tiles, bell_tiles, money_tiles = auto_play(
-                                player, rack, preferences, round, choices, valid_cols, doubles,
-                                h_jkpt, d_jkpt, roll, empty, cherry_tiles, orange_tiles, bell_tiles, money_tiles,
-                                interactive=False)
+                        play_cnt = 1
+                        while play_cnt <= num_plays:
+                            if empty_cells(player) == 0:
+                                play_cnt += 1
+                            elif empty_cells(player) > 0:
+                                undo = True
+                                while undo:
+                                    valid_cols, undo, cherry_tiles, orange_tiles, bell_tiles, money_tiles = select_tiles(
+                                        player, round, choices, valid_cols, doubles, h_jkpt, d_jkpt,
+                                        roll, swap, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
+                                play_cnt += 1
+                    else:
+                        valid_cols, rack, preferences, h_jkpt, d_jkpt, cherry_tiles, orange_tiles, bell_tiles, money_tiles = auto_play(
+                            player, rack, preferences, round, choices, valid_cols, doubles,
+                            h_jkpt, d_jkpt, roll, empty, cherry_tiles, orange_tiles, bell_tiles, money_tiles,
+                            interactive=False, silent=False)
 
-                        LOGGER.debug(f"preferences is {preferences}")
-                        (h_jkpt, d_jkpt) = print_rack(h_jkpt, d_jkpt, round, player,
-                                                      cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                        if player == 1:
-                            try:
-                                input("End of turn, player %s. Press any key to continue. " % str(player))
-                            except Exception as e:
-                                LOGGER.error(f"Error waiting for end of turn input: {e}")
-                        else:
-                            bot_turn_pause()
-                            print()
+                    if player == 1:
+                        if not _wait_for_enter(f"End of turn, player {player}. Press <Enter> to continue. "):
+                            forfeit = True
+                            break
+                    else:
+                        bot_turn_pause()
                         print()
-                    else:
-                        LOGGER.info(f"Player {player} has no empty cells; ending participation in this round")
-                        cont_round[player - 1] = False
-                    if player == num_players:
-                        player = 1
-                    else:
-                        player += 1
-                    continue_round = any(cont_round.values())
-
-                sound_bell()
-                print("End of round %s." % str(round))
-                print()
-                round_scores = {}
-                for plr in range(1, len(game) + 1):
-                    round_scores.update({plr: game[plr - 1][round - 1]})
-                round_values = round_scores.values()
-                high_score = max(round_values)
-                high_player = []
-                for k in iter(round_scores.keys()):
-                    if round_scores[k] == high_score:
-                        high_player.append(k)
-                bonus_score = [30, 60, 120]
-                for x in high_player:
-                    player_bonus[x - 1][round - 1] = bonus_score[round - 1]
-                if len(high_player) == 1:
-                    print("The round %s high round bonus of %s goes to player %s." % (str(round), str(bonus_score[round - 1]), str(int(high_player[0]))))
-                    LOGGER.info(f"Round {round} high round bonus {bonus_score[round - 1]} awarded to player {int(high_player[0])}")
-                    high_scores("ROUND", int(high_player[0]), max(round_values), num_players, round - 1)
+                    print()
                 else:
-                    print("The round %s high round bonus of %s goes to players %s." % (str(round), str(bonus_score[round - 1]), str(high_player)))
-                    LOGGER.info(f"Round {round} high round bonus {bonus_score[round - 1]} awarded to players {high_player}")
-                print()
-                try:
-                    input("Press any key to update the score and continue. ")
-                except Exception as e:
-                    LOGGER.error(f"Error waiting for continue input: {e}")
-                print_rack(h_jkpt, d_jkpt, round, player, cherry_tiles, orange_tiles, bell_tiles, money_tiles)
-                forfeit = score_rack(round, rack, game, player_bonus, forfeit)
+                    LOGGER.info(f"Player {player} has no empty cells; ending participation in this round")
+                    cont_round[player - 1] = False
+                player = 1 if player == num_players else player + 1
+                continue_round = any(cont_round.values())
+
+            last_supply = {
+                'C': cherry_tiles,
+                'O': orange_tiles,
+                'B': bell_tiles,
+                'M': money_tiles,
+            }
+            if forfeit:
+                break
+
+            sound_bell()
+            print(f"End of round {round}.\n")
+            round_scores = {plr: game[plr - 1][round - 1] for plr in range(1, len(game) + 1)}
+            high_score = max(round_scores.values())
+            high_player = [k for k, v in round_scores.items() if v == high_score]
+            bonus_val = BONUS_SCORE[round - 1]
+            for x in high_player:
+                player_bonus[x - 1][round - 1] = bonus_val
+            if len(high_player) == 1:
+                print(f"The round {round} high round bonus of {bonus_val} goes to player {high_player[0]}.")
+                LOGGER.info(f"Round {round} high round bonus {bonus_val} awarded to player {high_player[0]}")
+            else:
+                winners_str = ", ".join(str(p) for p in high_player)
+                print(f"The round {round} high round bonus of {bonus_val} goes to players [{winners_str}].")
+                LOGGER.info(f"Round {round} high round bonus {bonus_val} awarded to players {high_player}")
+            for x in high_player:
+                high_scores("ROUND", int(x), high_score, num_players, round - 1)
+            print()
+            if not _wait_for_enter("Press <Enter> to update the score and continue. "):
+                forfeit = True
+                break
+            forfeit = score_rack(round, rack, game, player_bonus, forfeit, supply=last_supply)
 
         sound_bell()
-        score_rack(round, rack, game, player_bonus, forfeit)
-        print()
-        print("Game Over.")
-        print()
         if not forfeit:
-            total = []
-            all = []
-            for plr in range(len(game)):
-                total.append(0)
-                for rnd in range(3):
-                    total[plr] += game[plr][rnd] + player_bonus[plr][rnd]
-                all.append(total[plr])
-            high_score = max(all)
-            high_player = []
-            for k in range(len(total)):
-                if total[k] == high_score:
-                    high_player.append(k)
+            score_rack(last_round, rack, game, player_bonus, True, supply=last_supply)
+        print()
+        print("Game Over.\n")
+        if not forfeit:
+            total = [sum(game[plr]) + sum(player_bonus[plr]) for plr in range(len(game))]
+            high_score = max(total)
+            high_player = [k for k, t in enumerate(total) if t == high_score]
             if len(high_player) == 1:
-                print("The winner is player " + str(high_player[0] + 1) + " with " + str(max(total)) + " points!")
-                LOGGER.info(f"Game winner: player {high_player[0] + 1} with {max(total)} points")
-                high_scores("GAME", int(high_player[0]) + 1, max(total), num_players, round - 1)
-            elif len(high_player) == 2:
-                print('The winners are players ' + str(high_player[0] + 1) + ' and ' + str(high_player[1] + 1) + ' with ' + str(max(total)) + ' points!')
-                LOGGER.info(f"Game winners: players {high_player[0] + 1} and {high_player[1] + 1} with {max(total)} points")
-            elif len(high_player) == 3:
-                print('The winners are players ' + str(high_player[0] + 1) + ', ' + str(high_player[1] + 1) + ', and ' + str(high_player[2] + 1) + ' with ' + str(max(total)) + ' points!')
-                LOGGER.info(f"Game winners: players {high_player[0] + 1}, {high_player[1] + 1}, and {high_player[2] + 1} with {max(total)} points")
-            elif len(high_player) == 4:
-                print('The winners are players ' + str(high_player[0] + 1) + ', ' + str(high_player[1] + 1) + ', ' + str(high_player[2] + 1) + ', and ' + str(high_player[3] + 1) + ' with ' + str(max(total)) + ' points!')
-                LOGGER.info(f"Game winners: players {high_player[0] + 1}, {high_player[1] + 1}, {high_player[2] + 1}, and {high_player[3] + 1} with {max(total)} points")
+                print(f"The winner is player {high_player[0] + 1} with {high_score} points!")
+                LOGGER.info(f"Game winner: player {high_player[0] + 1} with {high_score} points")
+            else:
+                winner_nums = [str(p + 1) for p in high_player]
+                if len(winner_nums) == 2:
+                    joined = f"{winner_nums[0]} and {winner_nums[1]}"
+                else:
+                    joined = ", ".join(winner_nums[:-1]) + f", and {winner_nums[-1]}"
+                print(f"The winners are players {joined} with {high_score} points!")
+                LOGGER.info(f"Game winners: players {joined} with {high_score} points")
+            for p_idx in high_player:
+                high_scores("GAME", int(p_idx) + 1, high_score, num_players, last_round - 1)
             print()
+        else:
+            print("Game forfeited.\n")
         again_input_err = True
         while again_input_err:
             try:
-                again_yn = input("Would you like to play again? (Y/N) ")
+                again_yn = input("Would you like to play again? (Y/N) ").strip().upper()
+            except EOFError:
+                play_again = False
+                break
             except Exception as e:
                 LOGGER.error(f"Error reading play again input: {e}")
                 sound_bell()
                 continue
-            if again_yn.upper() == "Y":
+            if again_yn == "Y":
                 again_input_err = False
                 print()
-            elif again_yn.upper() == "N":
+            elif again_yn == "N":
                 again_input_err = False
                 play_again = False
-                print()
-                print("Thank you for playing!")
-                print()
+                print("\nThank you for playing!\n")
             else:
                 sound_bell()
                 print()
+
