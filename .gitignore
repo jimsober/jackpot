@@ -1,4 +1,5 @@
 __pycache__/
+config.json
 high_scores.json
 jackpot_log.json*
 rolls_results.csv

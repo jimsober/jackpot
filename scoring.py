@@ -1,7 +1,6 @@
 """Shared scoring, dice, display, and board mechanics for Jackpot."""
 
 from collections import Counter
-from itertools import groupby
 import os
 import sys
 
@@ -128,34 +127,22 @@ def copy_board(board):
 
 def empty_cells_count(board):
     """Count empty playable cells on board (excluding the pit at (5, 5))."""
-    cnt = 0
-    row = 0
-    while row < len(board):
-        col = 0
-        while col < len(board[row]):
-            if row == 5 and col == 5:
-                pass
-            elif board[row][col] == '_':
-                cnt += 1
-            col += 1
-        row += 1
-    return cnt
+    return (
+        board[1].count('_')
+        + board[2].count('_')
+        + board[3].count('_')
+        + board[4].count('_')
+        + board[5][:5].count('_')
+    )
 
 
 def get_valid_cols(board):
     """Return 1-indexed valid columns that currently have at least one empty cell.
     Column 6 corresponds to the pit slot at (5, 5).
     """
-    valid_col = []
-    row = 0
-    while row < len(board):
-        col = 0
-        while col < len(board[row]):
-            if board[row][col] == '_':
-                if (col + 1) not in valid_col:
-                    valid_col.append(col + 1)
-            col += 1
-        row += 1
+    valid_col = [c + 1 for c in range(5) if any(board[r][c] == '_' for r in range(c + 1, 6))]
+    if board[5][5] == '_':
+        valid_col.append(6)
     return valid_col
 
 
@@ -181,15 +168,21 @@ def drop_tile(board, col_1_indexed, tile):
 
 def count_board_tiles(board):
     """Count tiles placed on the rack (excluding the pit at (5, 5))."""
-    counts = {'C': 0, 'O': 0, 'B': 0, 'M': 0}
+    c_cnt = o_cnt = b_cnt = m_cnt = 0
     for r in range(1, 6):
-        for c in range(len(board[r])):
-            if r == 5 and c == 5:
-                continue
-            tile = board[r][c]
-            if tile in counts:
-                counts[tile] += 1
-    return counts
+        row = board[r]
+        limit = 5 if r == 5 else len(row)
+        for c in range(limit):
+            tile = row[c]
+            if tile == 'C':
+                c_cnt += 1
+            elif tile == 'O':
+                o_cnt += 1
+            elif tile == 'B':
+                b_cnt += 1
+            elif tile == 'M':
+                m_cnt += 1
+    return {'C': c_cnt, 'O': o_cnt, 'B': b_cnt, 'M': m_cnt}
 
 
 def calculate_rack_bonus(counts):
@@ -216,57 +209,65 @@ def calculate_rack_bonus(counts):
     return bonus
 
 
+def _score_line_3(a, b, c):
+    if a == b == c and a in LINE_SCORES:
+        return LINE_SCORES[a][3]
+    return 0
+
+
+def _score_line_4(a, b, c, d):
+    if b == c and b in LINE_SCORES:
+        if a == b and c == d:
+            return LINE_SCORES[b][4]
+        if a == b or c == d:
+            return LINE_SCORES[b][3]
+    return 0
+
+
+def _score_line_5(a, b, c, d, e):
+    if c not in LINE_SCORES:
+        return 0, False
+    if a == b == c == d == e:
+        return LINE_SCORES[c][5], True
+    if (a == b == c == d) or (b == c == d == e):
+        return LINE_SCORES[c][4], False
+    if (a == b == c) or (b == c == d) or (c == d == e):
+        return LINE_SCORES[c][3], False
+    return 0, False
+
+
+def score_board_and_counts(board):
+    """Calculate total score, jackpot flags, and tile counts in a single pass.
+    Returns (score, jackpot_H, jackpot_D, counts).
+    """
+    r1 = board[1]
+    r2 = board[2]
+    r3 = board[3]
+    r4 = board[4]
+    r5 = board[5]
+
+    score = 0
+    # Horizontal consecutive tiles: Row3, Row4, Row5
+    score += _score_line_3(r3[0], r3[1], r3[2])
+    score += _score_line_4(r4[0], r4[1], r4[2], r4[3])
+    s5_h, jackpot_H = _score_line_5(r5[0], r5[1], r5[2], r5[3], r5[4])
+    score += s5_h
+
+    # Diagonal consecutive tiles: DL3, DL3a, DL4, DL5
+    score += _score_line_3(r3[0], r4[1], r5[2])
+    score += _score_line_3(r5[0], r4[1], r3[2])
+    score += _score_line_4(r2[0], r3[1], r4[2], r5[3])
+    s5_d, jackpot_D = _score_line_5(r1[0], r2[1], r3[2], r4[3], r5[4])
+    score += s5_d
+
+    counts = count_board_tiles(board)
+    score += calculate_rack_bonus(counts)
+    return score, jackpot_H, jackpot_D, counts
+
+
 def score_board(board):
     """Calculate total score for a board along with horizontal/diagonal jackpot flags.
     Returns (score, jackpot_H, jackpot_D).
     """
-    score = 0
-    jackpot_H = False
-    jackpot_D = False
-
-    # Horizontal consecutive tiles
-    L3 = [board[3][c] for c in range(3)]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(L3)]:
-        if count == 3 and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][3]
-
-    L4 = [board[4][c] for c in range(4)]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(L4)]:
-        if count in (3, 4) and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][count]
-
-    L5 = [board[5][c] for c in range(5)]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(L5)]:
-        if count in (3, 4, 5) and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][count]
-            if count == 5:
-                jackpot_H = True
-
-    # Diagonal consecutive tiles
-    DL3 = [board[3][0], board[4][1], board[5][2]]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(DL3)]:
-        if count == 3 and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][3]
-
-    DL3a = [board[5][0], board[4][1], board[3][2]]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(DL3a)]:
-        if count == 3 and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][3]
-
-    DL4 = [board[2][0], board[3][1], board[4][2], board[5][3]]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(DL4)]:
-        if count in (3, 4) and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][count]
-
-    DL5 = [board[1][0], board[2][1], board[3][2], board[4][3], board[5][4]]
-    for tile, count in [(k, sum(1 for _ in g)) for k, g in groupby(DL5)]:
-        if count in (3, 4, 5) and tile in LINE_SCORES:
-            score += LINE_SCORES[tile][count]
-            if count == 5:
-                jackpot_D = True
-
-    # Rack bonus
-    counts = count_board_tiles(board)
-    score += calculate_rack_bonus(counts)
-
+    score, jackpot_H, jackpot_D, _ = score_board_and_counts(board)
     return score, jackpot_H, jackpot_D

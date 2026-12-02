@@ -50,48 +50,58 @@ def print_board(round_num, player, board, game):
 
 if __name__ == '__main__':
     play_again = True
-    while play_again:
-        clear_screen()
-        game = initialize_game(1)
-        board = initialize_board(1)
-        print_board(1, 1, board, game)
-        for row in range(5, 0, -1):
-            for col in range(4, -1, -1):
-                if col < row:
-                    while True:
-                        try:
-                            selection = input(f'Select a tile for Row {row}, Col {col + 1} [C, O, B, M]: ').strip().upper()
-                        except EOFError:
-                            play_again = False
+    try:
+        while play_again:
+            clear_screen()
+            game = initialize_game(1)
+            board = initialize_board(1)
+            print_board(1, 1, board, game)
+            quit_requested = False
+            for row in range(5, 0, -1):
+                for col in range(4, -1, -1):
+                    if col < row:
+                        while True:
+                            try:
+                                selection = input(f'Select a tile for Row {row}, Col {col + 1} [C, O, B, M] (or Q to quit): ').strip().upper()
+                            except EOFError:
+                                play_again = False
+                                quit_requested = True
+                                break
+                            print()
+                            if selection == 'Q':
+                                play_again = False
+                                quit_requested = True
+                                print("Thank you for playing!\n")
+                                break
+                            if selection in ('C', 'O', 'B', 'M'):
+                                board[0][row][col] = selection
+                                break
+                            sound_bell()
+                        if quit_requested:
                             break
-                        print()
-                        if selection in ('C', 'O', 'B', 'M'):
-                            board[0][row][col] = selection
-                            break
-                        sound_bell()
-                    if not play_again:
-                        break
-                    print_board(1, 1, board, game)
-            if not play_again:
+                        print_board(1, 1, board, game)
+                if quit_requested:
+                    break
+            if quit_requested or not play_again:
                 break
-        if not play_again:
-            break
-        sound_bell()
-        print("Game Over.\n")
-        print_board(1, 1, board, game)
-        while True:
-            try:
-                again_yn = input("Would you like to play again? (Y/N) ").strip().upper()
-            except EOFError:
-                play_again = False
-                break
-            if again_yn == "Y":
-                print()
-                break
-            elif again_yn == "N":
-                play_again = False
-                print("\nThank you for playing!\n")
-                break
-            else:
-                sound_bell()
-                print()
+            sound_bell()
+            print("Game Over.\n")
+            print_board(1, 1, board, game)
+            while True:
+                try:
+                    again_yn = input("Would you like to play again? (Y/N) ").strip().upper()
+                except EOFError:
+                    play_again = False
+                    break
+                if again_yn == "Y":
+                    print()
+                    break
+                elif again_yn in ("N", "Q"):
+                    play_again = False
+                    print("\nThank you for playing!\n")
+                    break
+                else:
+                    sound_bell()
+                    print()
+    except KeyboardInterrupt:
+        print("\nThank you for playing!\n")
