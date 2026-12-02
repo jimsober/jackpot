@@ -417,8 +417,8 @@ class TestJackpotRobot(unittest.TestCase):
         jackpot.game, jackpot.player_bonus, _ = jackpot.initialize_game(1)
         jackpot.rack[0][5][5] = 'M'
 
-        # User picks 'U', chooses col 1, undoes at confirmation ('Z'), cancels column ('Z'), then chooses 'N'
-        inputs = ['U', '1', 'Z', 'Z', 'N']
+        # User picks 'U', chooses col 1, undoes at confirmation ('Z'), cancels column ('Z'), then chooses 'K'
+        inputs = ['U', '1', 'Z', 'Z', 'K']
         orig_input = builtins.input
         builtins.input = lambda *args: inputs.pop(0)
         try:
@@ -486,6 +486,116 @@ class TestJackpotRobot(unittest.TestCase):
         self.assertIn("1 2 3 4 5 | Pit", out)
         self.assertIn("Round: 100", out)
         self.assertIn("Bonus: 30", out)
+
+    def test_quit_anytime_across_prompts(self):
+        import builtins
+        jackpot.rack = jackpot.initialize_rack(2)
+        jackpot.game, jackpot.player_bonus, _ = jackpot.initialize_game(2)
+        jackpot.rack[0][5][5] = 'C'
+
+        orig_input = builtins.input
+        try:
+            # _wait_for_enter raises QuitGame on 'q'
+            builtins.input = lambda *args: 'q'
+            with self.assertRaises(jackpot.QuitGame):
+                jackpot._wait_for_enter("Prompt: ")
+
+            # handle_pit_action raises QuitGame on 'Q'
+            builtins.input = lambda *args: 'Q'
+            with self.assertRaises(jackpot.QuitGame):
+                jackpot.handle_pit_action(
+                    1, 1, ['C', 'M'], [1, 2, 3, 4, 5], {0: False}, {0: False},
+                    ['C', 'C', 'C', 'O'], False, 10, 10, 10, 10
+                )
+
+            # select_tiles raises QuitGame on 'q'
+            builtins.input = lambda *args: 'q'
+            with self.assertRaises(jackpot.QuitGame):
+                jackpot.select_tiles(
+                    1, 1, ['C', 'M'], [1, 2, 3, 4, 5], False, {0: False}, {0: False},
+                    ['C', 'C', 'M', 'M'], False, 10, 10, 10, 10
+                )
+
+            # place_tile raises QuitGame on 'Q' at column prompt and confirmation prompt
+            builtins.input = lambda *args: 'Q'
+            with self.assertRaises(jackpot.QuitGame):
+                jackpot.place_tile(
+                    1, 1, {0: False}, {0: False}, 'C', [1, 2, 3, 4, 5], 15,
+                    False, False, 10, 10, 10, 10
+                )
+
+            confirm_inputs = ['1', 'q']
+            builtins.input = lambda *args: confirm_inputs.pop(0)
+            with self.assertRaises(jackpot.QuitGame):
+                jackpot.place_tile(
+                    1, 1, {0: False}, {0: False}, 'C', [1, 2, 3, 4, 5], 15,
+                    False, False, 10, 10, 10, 10
+                )
+        finally:
+            builtins.input = orig_input
+
+    def test_interactive_cli_quit_mid_game(self):
+        import subprocess
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'jackpot.py')
+        # 2 players -> Enter to start -> Q at first roll/pause -> Q at play again
+        proc = subprocess.run(
+            [sys.executable, script_path, '--bot-turn-pause', '0'],
+            input="2\n\nQ\nQ\nQ\n",
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("Thank you for playing!", proc.stdout)
+
+    def test_select_tiles_multiple_choices_when_swap_flag_true(self):
+        import builtins
+        orig_input = builtins.input
+        inputs = ['M', '1', '']
+        builtins.input = lambda *args: inputs.pop(0)
+        try:
+            jackpot.rack = jackpot.initialize_rack(1)
+            jackpot.game, jackpot.player_bonus, _ = jackpot.initialize_game(1)
+            valid_cols, undo, c, o, b, m = jackpot.select_tiles(
+                1, 1, ['C', 'M'], [1, 2, 3, 4, 5], True, {0: False}, {0: False},
+                ['C', 'C', 'C', 'C'], True, 10, 10, 10, 10
+            )
+            self.assertFalse(undo)
+            self.assertEqual(m, 9)
+            self.assertEqual(jackpot.rack[0][5][0], 'M')
+        finally:
+            builtins.input = orig_input
+
+    def test_fast_score_board_matches_reference(self):
+        import random
+        from itertools import groupby
+        import scoring
+
+        def ref_score_board(board):
+            score = 0
+            jh = jd = False
+            for name, cells in scoring.LINES:
+                line = [board[r][c] for r, c in cells]
+                for tile, g in groupby(line):
+                    cnt = sum(1 for _ in g)
+                    if cnt >= 3 and tile in scoring.LINE_SCORES:
+                        score += scoring.LINE_SCORES[tile][cnt]
+                        if cnt == 5:
+                            if name == 'Row5':
+                                jh = True
+                            elif name == 'DL5':
+                                jd = True
+            counts = scoring.count_board_tiles(board)
+            score += scoring.calculate_rack_bonus(counts)
+            return score, jh, jd
+
+        rng = random.Random(123)
+        for _ in range(250):
+            b = scoring.create_empty_board()
+            for r in range(1, 6):
+                for c in range(r):
+                    b[r][c] = rng.choice(['_', 'C', 'O', 'B', 'M'])
+            self.assertEqual(scoring.score_board(b), ref_score_board(b))
 
 
 if __name__ == '__main__':

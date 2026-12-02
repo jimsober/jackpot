@@ -3,7 +3,7 @@
 ## Game
 * 2-4 player game, single player versus 1 to 3 computer opponents.
 * Each game consists of 3 rounds.
-* Option to forfeit game at the end of each of the first two rounds.
+* Option to quit/forfeit at any prompt (`Q` or `Ctrl+C`), as well as at the end of each of the first two rounds.
 * Option to play again at the end of the game.
 * 4 dice, two white and two yellow (see [Dice sides](#dice-sides)).
 * 3 or more of a tile in a row horizontally or diagonally scores (see [Scoring](#horizontal-or-diagonal-consecutive-tiles)).
@@ -84,16 +84,19 @@ The main game entry point. Supports interactive play, high score tracking, and a
 Manages persistent Top-5 leaderboards for both High Game and High Round scores across 2-, 3-, and 4-player games. Run `python3 high_scores.py` to view formatted leaderboards.
 
 ### stackpot.py
-Using this script, you can build a rack with tiles of your choosing so you can see the score of any rack.
+Using this script, you can build a rack with tiles of your choosing so you can see the score of any rack (enter `Q` at any prompt to quit).
 
 ### scoring.py
-Shared module containing rack mechanics, coordinate gravity, line checks, and board scoring used by `jackpot.py`, `racks.py`, and `stackpot.py`.
+Shared module containing rack mechanics, coordinate gravity, line checks, board scoring, dice evaluation, and terminal display helpers used by `jackpot.py`, `racks.py`, `rolls.py`, and `stackpot.py`.
 
 ### rolls.py
 Create a csv file with the tile_choices, double_tiles flag, and empty_pit flag for every dice roll combination.
 
 ### racks.py
 Create a csv file with the score for every unique rack combination.
+
+### test_jackpot.py
+Unit test suite covering board mechanics, scoring, pit actions, undo/quit behavior, high scores, and AI simulations. Run with `python3 -m unittest test_jackpot.py`.
 
 ## Command Line Options
 `jackpot.py` supports several CLI arguments:
@@ -104,6 +107,7 @@ Create a csv file with the score for every unique rack combination.
 | `-p`, `--players` | `2`, `3`, `4` | Number of players for simulation (default: `4`) |
 | `--seed` | `<int>` | Optional random seed for reproducible tournament results |
 | `-l`, `--leaderboard` | none | Display Top-5 leaderboards and exit |
+| `--bot-turn-pause` | `<float>` | Override end-of-turn pause for bot players in seconds (`0` to disable) |
 | `-h`, `--help` | none | Show command-line help message and options |
 
 ## High Scores
@@ -134,16 +138,17 @@ On first launch, if `high_scores.json` doesn’t exist, the app will create it b
 - `botDefenseAlpha` (number): Weighting factor for defensive sensitivity in the robot’s EV evaluation (how much to penalize enabling opponents). Default: `0.0`.
 - `botTurnPause` (number): Additional pause (in seconds) at the end of each bot turn to review the board state. Set `0` to disable. Default: `2.0`.
 
+ANSI tile colors are emitted automatically on interactive TTYs and disabled when `NO_COLOR` is set or output is redirected.
+
 ### Logging
 
-All scripts use a shared rotating JSON logger defined in 
-
-`shared_logger.py`
+All scripts use a shared rotating JSON logger defined in `shared_logger.py`.
 
 Use it by importing and requesting a named logger:
 
 ```python
 from shared_logger import get_logger
 LOGGER = get_logger("your_module_name")
+```
 
 
