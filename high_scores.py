@@ -173,15 +173,37 @@ def format_leaderboard(data=None, max_entries=DEFAULT_MAX_ENTRIES):
         entries = data.get(key, [])
         for p in range(2, 5):
             p_entries = [e for e in entries if e.get('players') == p]
-            p_entries.sort(key=lambda x: (x.get('score', 0), _parse_entry_date(x)), reverse=True)
+            # Sort descending by score and ascending by date (oldest first) within ties
+            p_entries.sort(key=lambda x: (_parse_entry_date(x), ), reverse=False)  # sort by date ascending first
+            p_entries.sort(key=lambda x: x.get('score', 0), reverse=True)  # then sort by score descending
+
             p_entries = p_entries[:max_entries]
 
             if not p_entries:
                 lines.append(f"{p}-player    None recorded")
             else:
+                ranks = []
+                rank = 1
+                count_at_rank = 1
+                prev_score = None
+
+                for idx, entry in enumerate(p_entries):
+                    score = entry.get('score', 0)
+                    if prev_score is None:
+                        rank = 1
+                        count_at_rank = 1
+                    else:
+                        if score == prev_score:
+                            count_at_rank += 1
+                        else:
+                            rank += count_at_rank
+                            count_at_rank = 1
+                    ranks.append(rank)
+                    prev_score = score
+
                 for idx, entry in enumerate(p_entries):
                     mode_label = f"{p}-player" if idx == 0 else ""
-                    rank_label = f"#{idx + 1}"
+                    rank_label = f"#{ranks[idx]}"
                     score_val = entry.get('score', 0)
                     user_val = entry.get('user', 'N/A')[:15]
                     date_val = entry.get('date', 'N/A')
@@ -199,3 +221,4 @@ if __name__ == '__main__':
     clear_screen()
     print_leaderboard()
     print()
+

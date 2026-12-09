@@ -161,12 +161,19 @@ def rack_score(player):
     return score_board(rack[player - 1])
 
 
-def describe_roll(dice, choices, doubles, empty):
-    """Return a short human-readable summary of special roll conditions."""
+def describe_roll(dice, choices, doubles, empty, pit_tile='_'):
+    """Return a short human-readable summary of special roll conditions.
+    Only include 'Pit unlocked!' if pit_tile is not empty ('_').
+    """
     if doubles:
-        return "4-of-a-kind! Doubles (2 placements) + Pit unlocked!"
+        msg = "4-of-a-kind! Doubles (2 placements)"
+        if pit_tile != '_':
+            msg += " + Pit unlocked!"
+        return msg
     if empty:
-        return "3-of-a-kind! Pit unlocked!"
+        if pit_tile != '_':
+            return "3-of-a-kind! Pit unlocked!"
+        return ""
     if len(choices) == 4:
         return "All different! Choose any tile."
     if len(choices) == 2:
@@ -330,6 +337,8 @@ def score_rack(round, rack, game, player_bonus, forfeit, supply=None):
     print("".join(f"{'Round: ' + str(game[plr][round - 1]):<{col_width}}" for plr in range(n_plrs)))
     print("".join(f"{'Bonus: ' + str(player_bonus[plr][round - 1]):<{col_width}}" for plr in range(n_plrs)))
     print()
+
+    # Removed duplicated full racks display and heading here per instructions
 
     if round < 3 and not forfeit:
         try:
@@ -1072,7 +1081,7 @@ def auto_play(player, rack, preferences, round, choices, valid_cols, doubles, h_
         roll_line = f"🤖 Player {player} rolls {format_tiles(roll)} resulting in {format_tiles(choices)}."
         bot_actions.append(roll_line)
         print(roll_line)
-        roll_note = describe_roll(roll, choices, doubles, empty)
+        roll_note = describe_roll(roll, choices, doubles, empty, pit_tile=board[5][5])
         if roll_note:
             if doubles:
                 sound_bell()
@@ -1524,7 +1533,7 @@ if __name__ == "__main__":
                             valid_cols = col_choices(player)
                             if player == 1:
                                 print(f"Your roll: {format_tiles(roll)}\n")
-                                roll_note = describe_roll(roll, choices, doubles, empty)
+                                roll_note = describe_roll(roll, choices, doubles, empty, pit_tile=rack[player - 1][5][5])
                                 if roll_note:
                                     if doubles:
                                         sound_bell()
@@ -1632,6 +1641,10 @@ if __name__ == "__main__":
                 for p_idx in high_player:
                     high_scores("GAME", int(p_idx) + 1, high_score, num_players, last_round - 1)
                 print()
+
+                # --- Removed added full racks heading and duplicate racks display ---
+                # The racks are displayed already sufficiently in print_rack and score_rack
+
             else:
                 print("Game forfeited.\n")
             again_input_err = True
